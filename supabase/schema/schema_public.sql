@@ -1,7 +1,7 @@
 -- ============================================================
 -- SCHÉMA COMPLET DE LA BASE — exporté de la base de production
 -- le 2026-09-11T14:15:27.336Z (lecture seule).
--- Mis à jour le 2026-12-12 (migrations 20261212a, b, c). Ne pas modifier à la main :
+-- Mis à jour le 2026-12-12 (migrations 20261212a, b, c, d). Ne pas modifier à la main :
 -- ce fichier se régénère. Les changements passent par supabase/migrations.
 -- ============================================================
 set check_function_bodies = off;
@@ -4705,7 +4705,9 @@ AS $function$
     'anomalies', (
       select count(*) from public.pieces p
       where  p.nature = 'vente' and p.etat = 'validee'
-        and  (not exists (select 1 from public.pieces_lignes l where l.piece_id = p.id)
+        -- Une facture Kontzo n'a pas de lignes ici : son détail est dans le PDF.
+        and  ((p.origine <> 'externe'
+               and not exists (select 1 from public.pieces_lignes l where l.piece_id = p.id))
               or p.acomptes_deduits > p.montant_ttc + 0.005
               or exists (select 1 from public.reglements r
                          where r.piece_id = p.id and r.date_reglement is null)))
