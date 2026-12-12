@@ -5,6 +5,9 @@ import { profilCourant } from '@/lib/auth';
 import { peut } from '@/lib/permissions';
 import type { Piece, LignePiece, Tiers, Reglement } from '@/lib/registre';
 import DetailFacture, { type DevisRattachable } from './DetailFacture';
+import DetailVenteExterne, {
+  type PieceKontzo, type ReglementKontzo, type FichierKontzo, type OperationLibre,
+} from './DetailVenteExterne';
 import type { Prestation, TransactionQonto } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
@@ -23,6 +26,49 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
     .single();
 
   if (!piece || (piece.nature !== 'vente' && piece.nature !== 'avoir')) notFound();
+
+  /* Une facture émise dans Kontzo : l'écriture se consulte, ne se
+     modifie pas. Son document est le PDF joint, pas un rendu d'ici. */
+  if (piece.origine === 'externe') {
+    const [{ data: regs }, { data: justifs }, { data: libres }] = await Promise.all([
+      supabase.from('reglements').select('id, date_reglement, montant, moyen, transaction_id, transactions_qonto(numero_piece)')
+        .eq('piece_id', id).order('date_reglement'),
+      supabase.from('justificatifs').select('id, chemin, nom_original').eq('piece_id', id),
+      supabase.from('transactions_qonto')
+        .select('id, numero_piece, date_operation, montant, contrepartie, libelle')
+        .eq('statut_traitement', 'a_traiter').eq('statut_qonto', 'completed').eq('sens', 'credit')
+        .order('date_operation', { ascending: false }).limit(30),
+    ]);
+    const fichiers: FichierKontzo[] = await Promise.all((justifs ?? []).map(async (j) => {
+      const { data } = await supabase.storage.from('justificatifs').createSignedUrl(j.chemin, 3600);
+      return { id: j.id, nom: j.nom_original ?? 'facture.pdf', url: data?.signedUrl ?? null };
+    }));
+    const reglements: ReglementKontzo[] = (regs ?? []).map((r) => {
+      const t = r.transactions_qonto as { numero_piece: string | null } | { numero_piece: string | null }[] | null;
+      const op = Array.isArray(t) ? t[0] : t;
+      return {
+        id: r.id, date_reglement: r.date_reglement, montant: Number(r.montant), moyen: r.moyen,
+        operation: op?.numero_piece ?? null, operation_id: r.transaction_id,
+      };
+    });
+    return (
+      <>
+        <Header section="ventes"
+          titre={piece.numero_externe ?? piece.numero_piece ?? 'Facture Kontzo'}
+          sousTitre={`${piece.tiers_libelle ?? ''} · ${piece.numero_piece ?? ''}`} />
+        <div className="content">
+          <DetailVenteExterne
+            piece={piece as PieceKontzo}
+            reglements={reglements}
+            fichiers={fichiers}
+            operations={(libres ?? []) as OperationLibre[]}
+            peutEncaisser={peut(profil.role, 'ventes', 'validate')}
+            peutAnnuler={peut(profil.role, 'ventes', 'delete')}
+          />
+        </div>
+      </>
+    );
+  }
 
   const [{ data: lignes }, { data: prestations }, { data: entreprise },
          { data: credits }, { data: reglements }] =

@@ -39,6 +39,8 @@ type Ligne = {
   libelle: string;
   contrepartie: string | null;
   montant: number;
+  /** Une ENTRÉE d'argent porte une facture de vente, pas une dépense. */
+  sens: 'debit' | 'credit';
   nom_justificatif: string | null;
   erreur_traitement: string | null;
   url: string | null;
@@ -289,7 +291,7 @@ export default function JustificatifsQonto({ lignes, categories, peutValider }: 
                 {/* Une écriture existe déjà */}
                 {aCorrespondance && e.phase !== 'traite' && (
                   <div className={styles.correspondance}>
-                    <p><strong>Une dépense correspond déjà</strong></p>
+                    <p><strong>{l.sens === 'credit' ? 'Une écriture correspond déjà' : 'Une dépense correspond déjà'}</strong></p>
                     <p style={{ fontSize: 'var(--fs-sm)', marginTop: '.3rem' }}>
                       <span className="mono">{corr?.numero_piece}</span> — {corr?.fournisseur},{' '}
                       {money(Number(corr?.montant_ttc ?? 0))}
@@ -324,8 +326,22 @@ export default function JustificatifsQonto({ lignes, categories, peutValider }: 
                   </div>
                 )}
 
+                {/* Une entrée d'argent : le document est une facture Kontzo. */}
+                {!aCorrespondance && !plusieurs && l.sens === 'credit' && (
+                  <div className={styles.centre}>
+                    <p className="muted" style={{ fontSize: 'var(--fs-sm)', lineHeight: 1.55 }}>
+                      C&apos;est une entrée d&apos;argent : le document est sans doute
+                      une facture Kontzo. Ouvrez l&apos;opération pour l&apos;enregistrer
+                      en vente, le PDF sera lu et joint.
+                    </p>
+                    <Link href={`/banque/${l.id}`} className="btn btn--gold">
+                      Enregistrer la vente
+                    </Link>
+                  </div>
+                )}
+
                 {/* Aucune écriture : extraction puis création */}
-                {!aCorrespondance && !plusieurs && e.phase === 'repos' && (
+                {!aCorrespondance && !plusieurs && l.sens !== 'credit' && e.phase === 'repos' && (
                   <div className={styles.centre}>
                     <p className="muted" style={{ fontSize: 'var(--fs-sm)', lineHeight: 1.55 }}>
                       Aucune dépense ne correspond à cette opération. Lisez le

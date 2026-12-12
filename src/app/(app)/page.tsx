@@ -1,7 +1,6 @@
 import Header from '@/components/Header';
 import EtatAutomatismes, { type EtatTraitement } from '@/components/EtatAutomatismes';
 import SeanceHebdo, { type Seance } from '@/components/accueil/SeanceHebdo';
-import Relances, { type Relance } from '@/components/accueil/Relances';
 import { ChiffresCles, Analyse, type Bord } from '@/components/accueil/TableauDeBord';
 import Echeancier from '@/components/Echeancier';
 import { type Groupes, sansRecurrences } from '@/lib/echeances';
@@ -43,9 +42,8 @@ export default async function Page() {
   }
 
   const supabase = await createClient();
-  const [seance, relances, sync, sauv, bord, comptes, echeances] = await Promise.all([
+  const [seance, sync, sauv, bord, comptes, echeances] = await Promise.all([
     supabase.rpc('seance_hebdomadaire'),
-    supabase.rpc('a_relancer'),
     supabase.from('synchronisations').select('statut, demarree_le, erreur')
       .order('demarree_le', { ascending: false }).limit(1).maybeSingle(),
     supabase.from('sauvegardes').select('statut, demarree_le, erreur')
@@ -90,11 +88,6 @@ export default async function Page() {
           ? <SeanceHebdo seance={seance.data as Seance}
               peutAgir={peut(profil.role, 'depenses', 'validate')} />
           : <Erreur message={seance.error?.message ?? 'La liste des tâches n’a pas pu être constituée.'} />}
-
-        {((relances.data ?? []) as Relance[]).length > 0 && (
-          <Relances lignes={(relances.data ?? []) as Relance[]}
-            peutRelancer={peut(profil.role, 'ventes', 'update')} />
-        )}
 
         {(urgentes.en_retard?.length ?? 0) + (urgentes.ce_mois?.length ?? 0) > 0 && (
           <div style={{ marginTop: '1.5rem' }}>

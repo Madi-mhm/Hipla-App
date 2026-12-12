@@ -71,12 +71,6 @@ const ETATS: Record<string, { libelle: string; classe: string }> = {
   annulee:   { libelle: 'Annulée', classe: 'badge--neutral' },
 };
 
-const DEGRES: Record<string, string> = {
-  rappel: 'Rappel d\u2019échéance',
-  relance: 'Relance',
-  mise_en_demeure: 'Mise en demeure',
-};
-
 const NATURES: Record<string, string> = {
   achat: 'Achat', vente: 'Facture', avoir: 'Avoir',
   creation: 'Frais de création', km: 'Indemnités kilométriques',
@@ -275,12 +269,13 @@ function Contenu({ a, onFermer, onRecharger }: {
         qui l'émettons. Lui en réclamer un revient à demander la preuve
         de ce qu'on vient d'écrire.
       */}
-      {a.nature !== 'vente' && a.nature !== 'avoir' && (
+      {/* Une facture Kontzo enregistrée ici, elle, porte son PDF. */}
+      {((a.nature !== 'vente' && a.nature !== 'avoir') || (a.justificatifs?.length ?? 0) > 0) && (
       <Justificatifs
         pieceId={a.id}
         liste={a.justificatifs ?? []}
-        manquante={a.facture_manquante}
-        modifiable={a.modifiable}
+        manquante={a.nature !== 'vente' && a.nature !== 'avoir' && a.facture_manquante}
+        modifiable={a.modifiable && a.nature !== 'vente' && a.nature !== 'avoir'}
         peutGerer
         onChange={onRecharger}
         exige={a.justificatif_exige}
@@ -291,58 +286,6 @@ function Contenu({ a, onFermer, onRecharger }: {
       />
       )}
 
-      {/* ---- Ce qui a été réclamé ---- */}
-      {a.nature === 'vente' && (a.relances?.length > 0 || Number(a.reste_du) > 0.005) && (
-        <div style={{ marginTop: '1rem' }}>
-          <p style={etiquette}>
-            Relances{a.relances?.length > 0 && ` — ${a.relances.length}`}
-          </p>
-
-          {a.relances?.length > 0 ? (
-            a.relances.map((r) => (
-              <div key={r.id} style={{
-                display: 'flex', justifyContent: 'space-between',
-                gap: '1rem', padding: '.3rem 0', fontSize: 'var(--fs-sm)',
-              }}>
-                <span>
-                  {DEGRES[r.degre] ?? r.degre}
-                  {r.moyen && <span className="muted"> · {r.moyen}</span>}
-                </span>
-                <span className="muted mono" style={{ fontSize: '.7rem' }}>
-                  {dateLong(r.envoyee_le)} · {money(Number(r.reste_du))}
-                </span>
-              </div>
-            ))
-          ) : (
-            <p className="muted" style={{ fontSize: 'var(--fs-sm)' }}>
-              Aucune relance envoyée.
-            </p>
-          )}
-
-          {/*
-            Le degré ne se choisit pas : il se déduit du retard. Envoyer
-            une mise en demeure pour trois jours coûte un client ; un
-            rappel poli après trois mois coûte une créance.
-          */}
-          {a.relance_possible && a.degre_suggere && (
-            <a href={`/api/ventes/${a.id}/relance`} target="_blank" rel="noopener"
-              className="btn btn--ghost" data-fenetre="oui"
-              style={{
-                display: 'inline-block', marginTop: '.5rem',
-                minHeight: 28, padding: '.15rem .7rem', fontSize: '.72rem',
-              }}>
-              Préparer {(DEGRES[a.degre_suggere] ?? '').toLowerCase()}
-            </a>
-          )}
-          {!a.relance_possible && a.derniere_relance && Number(a.reste_du) > 0.005 && (
-            <p className="muted" style={{ fontSize: 'var(--fs-xs)', marginTop: '.4rem' }}>
-              Prochaine relance possible à partir du{' '}
-              {dateLong(new Date(new Date(a.derniere_relance).getTime()
-                + 8 * 86400000).toISOString().slice(0, 10))}.
-            </p>
-          )}
-        </div>
-      )}
 
       {/*
         La facture n'était téléchargeable que depuis sa page complète.
@@ -359,7 +302,9 @@ function Contenu({ a, onFermer, onRecharger }: {
         et l'envoyer serait une erreur. On le télécharge depuis sa page,
         où l'on voit qu'il n'est pas émis.
       */}
-      {((a.nature === 'vente' || a.nature === 'avoir') && a.etat === 'validee') && (
+      {/* Une facture Kontzo n'a pas de PDF fabriqué ici : le sien est joint. */}
+      {((a.nature === 'vente' || a.nature === 'avoir') && a.etat === 'validee'
+        && (a.justificatifs?.length ?? 0) === 0) && (
         <div style={{
           display: 'flex', gap: '.5rem', marginTop: '1rem', flexWrap: 'wrap',
           paddingTop: '.8rem', borderTop: '1px solid var(--g-200)',
@@ -367,25 +312,6 @@ function Contenu({ a, onFermer, onRecharger }: {
           <a href={`/api/factures/${a.id}/pdf`} target="_blank" rel="noopener"
             className="btn btn--ghost btn--sm" data-fenetre="oui">
             {a.nature === 'avoir' ? "Télécharger l'avoir" : 'Télécharger la facture'}
-          </a>
-          {/*
-            Le courrier de relance vit dans le bloc « Relances », qui
-            connaît le délai de huit jours et le degré appelé par le
-            retard. Un second bouton ici appliquait une règle différente
-            — le reste dû seulement — et proposait de relancer une
-            facture non échue.
-          */}
-        </div>
-      )}
-
-      {a.nature === 'devis' && (
-        <div style={{
-          display: 'flex', gap: '.5rem', marginTop: '1rem', flexWrap: 'wrap',
-          paddingTop: '.8rem', borderTop: '1px solid var(--g-200)',
-        }}>
-          <a href={`/api/devis/${a.id}/pdf`} target="_blank" rel="noopener"
-            className="btn btn--ghost btn--sm" data-fenetre="oui">
-            Télécharger le devis
           </a>
         </div>
       )}

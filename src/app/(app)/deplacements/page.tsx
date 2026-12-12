@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import Header from '@/components/Header';
+import Reference from '@/components/Reference';
 import { createClient } from '@/lib/supabase/server';
 import { profilCourant } from '@/lib/auth';
 import { peut } from '@/lib/permissions';
@@ -41,9 +42,9 @@ export default async function Page() {
       // progressif, un cumul tronqué change le coefficient de chaque
       // kilomètre, pas seulement ceux au-delà de la 200e ligne.
       supabase.rpc('cumul_km_annuel', { p_annee: annee }),
-      // Les périodes déjà indemnisées : elles décident quels trajets
-      // peuvent encore être annulés.
-      supabase.from('pieces').select('periode_fin')
+      // Les écritures d'indemnités : chaque trajet sait désormais
+      // laquelle l'a payé (`indemnite_id`).
+      supabase.from('pieces').select('id, numero_piece, etat')
         .eq('nature', 'km').neq('etat', 'annulee'),
     ]);
 
@@ -71,14 +72,16 @@ export default async function Page() {
   const peutValider = peut(profil.role, 'depenses', 'validate');
   const peutCreer = peut(profil.role, 'depenses', 'create');
 
-  // Un trajet validé s'annule tant qu'aucune indemnité de l'année ne l'a
-  // compté : ni celle qui couvre sa date, ni une plus tardive, dont le
-  // cumul l'inclut. Même règle que `annuler_trajet`, qui refuse le reste.
-  const finsIndemnisees = ((indemnites ?? []) as Array<{ periode_fin: string | null }>)
-    .map((p) => p.periode_fin).filter((f): f is string => !!f);
+  // Un trajet validé s'annule tant que SON indemnité n'est pas constatée.
+  // Celle d'un autre associé, même à la même date, ne le concerne pas.
+  // Même règle que `annuler_trajet`, qui refuse le reste.
+  const indemnitesActives = new Map(
+    ((indemnites ?? []) as Array<{ id: string; numero_piece: string | null }>)
+      .map((p) => [p.id, p.numero_piece ?? 'en attente'])
+  );
   const annulables = new Set(peutValider ? deplacements
-    .filter((d) => d.statut === 'validee' && !finsIndemnisees.some(
-      (fin) => fin >= d.date_trajet && fin.slice(0, 4) === d.date_trajet.slice(0, 4)))
+    .filter((d) => d.statut === 'validee'
+      && !(d.indemnite_id && indemnitesActives.has(d.indemnite_id)))
     .map((d) => d.id) : []);
 
   return (
@@ -155,7 +158,8 @@ export default async function Page() {
                   sans lui, le remboursement n'est pas défendable en contrôle.
                 </p>
               ) : (
-                <Tableau lignes={deplacements} peutValider={false} annulables={annulables} />
+                <Tableau lignes={deplacements} peutValider={false} annulables={annulables}
+                  indemnites={indemnitesActives} />
               )}
             </div>
           </>
@@ -165,8 +169,9 @@ export default async function Page() {
   );
 }
 
-function Tableau({ lignes, peutValider, annulables }: {
+function Tableau({ lignes, peutValider, annulables, indemnites }: {
   lignes: Deplacement[]; peutValider: boolean; annulables?: Set<string>;
+  indemnites?: Map<string, string>;
 }) {
   return (
     <div className="table-scroll">
@@ -191,16 +196,18 @@ function Tableau({ lignes, peutValider, annulables }: {
             opacity: d.statut === 'annulee' ? 0.45 : 1,
           }}>
               <td style={td} className="mono">
-                {/* `d.numero_piece` (préfixe KM-) numérote le trajet, pas une
-                    pièce comptable : `Reference` cherchait `d.id` dans
-                    `pieces`, où il n'existe jamais — un trajet est un
-                    justificatif, l'écriture d'indemnité regroupe plusieurs
-                    trajets à la fois (`constater_indemnites_km`). Il n'y a
-                    pas encore de colonne reliant un trajet à la pièce qui
-                    l'a couvert : voir /areas/hipla-app pour l'améliorer. */}
+                {/* `d.numero_piece` (TRJ-) numérote le trajet, qui n'est pas
+                    une pièce comptable. L'écriture qui l'a indemnisé (KM-)
+                    regroupe plusieurs trajets ; elle s'affiche dessous. */}
                 <span style={{ fontSize: '.72rem', color: 'var(--g-500)' }}>
                   {d.numero_piece ?? '—'}
                 </span>
+                {d.indemnite_id && indemnites?.has(d.indemnite_id) && (
+                  <Reference id={d.indemnite_id}
+                    style={{ display: 'block', fontSize: '.66rem', color: 'var(--navy)' }}>
+                    {indemnites.get(d.indemnite_id)}
+                  </Reference>
+                )}
               </td>
               <td style={td}>{date(d.date_trajet)}</td>
               <td style={{ ...td, fontWeight: 500 }}>

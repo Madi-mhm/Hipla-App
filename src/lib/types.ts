@@ -84,6 +84,8 @@ export type Deplacement = {
   statut: 'en_attente' | 'validee' | 'rejetee' | 'annulee';
   annule_le?: string | null;
   motif_annulation?: string | null;
+  /** L'écriture d'indemnités (KM-) qui a payé ce trajet. */
+  indemnite_id?: string | null;
   cree_par: string;
   cree_le: string;
   vehicules?: Vehicule;
@@ -277,6 +279,8 @@ export type Prestation = {
 export type Facture = {
   id: string;
   numero_piece: string | null;
+  /** Numéro de la facture dans Kontzo, quand elle y a été émise. */
+  numero_externe?: string | null;
   client_id: string;
   devis_id: string | null;
   nature: 'facture' | 'acompte' | 'solde' | 'avoir';

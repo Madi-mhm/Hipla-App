@@ -5,8 +5,7 @@ import { profilCourant } from '@/lib/auth';
 import { peut } from '@/lib/permissions';
 import { statutVente, natureVente } from '@/lib/registre';
 import ListeFactures from './ListeFactures';
-import type { Facture, Prestation } from '@/lib/types';
-import type { Tiers } from '@/lib/registre';
+import type { Facture } from '@/lib/types';
 
 export const metadata = { title: 'Ventes — Hipla Comptable' };
 export const dynamic = 'force-dynamic';
@@ -26,7 +25,7 @@ export default async function Page() {
 
   const supabase = await createClient();
 
-  const [{ data: pieces }, { data: clients }, { data: prestations }, { data: etat }] =
+  const [{ data: pieces }, { data: clients }, { data: etat }] =
     await Promise.all([
       supabase.from('pieces')
         .select('*, tiers(nom, type, email)')
@@ -34,8 +33,7 @@ export default async function Page() {
         .order('date_piece', { ascending: false })
         .limit(200),
       // Les clients sont des tiers : c'est ce que lisent les factures.
-      supabase.from('tiers').select('*').eq('est_client', true).eq('actif', true).order('nom'),
-      supabase.from('prestations').select('*').eq('actif', true).order('ordre'),
+      supabase.from('tiers').select('nom').eq('est_client', true).eq('actif', true).order('nom'),
       supabase.rpc('etat_ventes'),
     ]);
 
@@ -44,6 +42,7 @@ export default async function Page() {
   const factures = (pieces ?? []).map((p) => ({
     id: p.id,
     numero_piece: p.numero_piece,
+    numero_externe: p.numero_externe,
     client_id: p.tiers_id,
     devis_id: null,
     nature: natureVente(p),
@@ -93,12 +92,11 @@ export default async function Page() {
 
   return (
     <>
-      <Header section="ventes" titre="Ventes" sousTitre="Factures, devis et encaissements" />
+      <Header section="ventes" titre="Ventes" sousTitre="Factures Kontzo et encaissements" />
       <div className="content">
         <ListeFactures
           factures={factures as unknown as Facture[]}
-          clients={(clients ?? []) as Tiers[]}
-          prestations={(prestations ?? []) as Prestation[]}
+          clients={(clients ?? []).map((c) => c.nom)}
           etat={etat}
           peutGerer={peut(profil.role, 'ventes', 'update')}
         />

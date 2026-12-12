@@ -76,7 +76,7 @@ export default function ConstaterKm({ etat, peutConstater }: {
       `${r.numero_piece} — ${money(Number(r.indemnite ?? 0))} pour `
       + `${r.trajets} trajet${(r.trajets ?? 0) > 1 ? 's' : ''} et `
       + `${Number(r.km_periode ?? 0).toFixed(0)} km. `
-      + 'La somme est portée à votre compte courant d\u2019associé.'
+      + 'Chaque somme est portée au compte courant de l\u2019associé propriétaire du véhicule.'
     );
     setEnCours(false);
     router.refresh();

@@ -20,6 +20,7 @@ import { createClient } from '@/lib/supabase/client';
 import { money, dateLong } from '@/lib/format';
 import Alerte from '@/components/Alerte';
 import type { Categorie } from '@/lib/types';
+import SaisieVente from '@/components/SaisieVente';
 
 /**
  * `candidats_pour_transaction` renvoie des PIÈCES, pas des opérations :
@@ -55,6 +56,7 @@ type Transaction = {
   a_justificatif: boolean;
   chemin_justificatif: string | null;
   nom_justificatif: string | null;
+  type_justificatif: string | null;
   motif_ecart: string | null;
 };
 
@@ -98,6 +100,8 @@ type Props = {
   ecriture: Ecriture;
   regle: Record<string, unknown> | null;
   peutGerer: boolean;
+  /** Clients connus, pour la saisie d'une facture Kontzo. */
+  clients: string[];
 };
 
 /** Comptes usuels d'une opération qui n'est ni un achat ni une vente. */
@@ -112,7 +116,7 @@ const COMPTES_DIVERS = [
 
 export default function DetailTransaction({
   transaction: t, categories, candidats, ouvertes, soldes, associes, urlJustificatif,
-  ecriture, regle, peutGerer,
+  ecriture, regle, peutGerer, clients,
 }: Props) {
   const router = useRouter();
   const [enCours, setEnCours] = useState(false);
@@ -561,6 +565,11 @@ export default function DetailTransaction({
             </button>
           </div>
         </div>
+      )}
+
+      {/* ---------- Vente facturée dans Kontzo ---------- */}
+      {!traitee && consolidee && t.sens === 'credit' && peutGerer && (
+        <SaisieVente operation={t} urlQonto={urlJustificatif} clients={clients} />
       )}
 
       {/* ---------- Avoir fournisseur ---------- */}

@@ -95,6 +95,11 @@ export async function chargerModeleFacture(id: string): Promise<Resultat> {
   if (!['vente', 'avoir', 'devis'].includes(String(piece.nature))) {
     return { erreur: "Cette pièce n'est pas un document de vente." };
   }
+  // Une facture émise dans Kontzo a SON document, joint à la pièce. En
+  // fabriquer un second ici produirait une copie qui n'a jamais été émise.
+  if (piece.origine === 'externe') {
+    return { erreur: 'Facture émise dans Kontzo : son PDF est joint à la pièce.' };
+  }
   const estDevis = piece.nature === 'devis';
 
   const tiers = piece.tiers as Record<string, unknown> | null;

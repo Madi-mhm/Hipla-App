@@ -62,8 +62,6 @@ export const SECTIONS: Section[] = [
     cle: 'ventes', libelle: 'Ventes', href: '/ventes', droit: { module: 'ventes' },
     onglets: [
       { href: '/ventes', libelle: 'Factures' },
-      { href: '/ventes/devis', libelle: 'Devis' },
-      { href: '/ventes/relances', libelle: 'Relances' },
     ],
   },
   { cle: 'tiers', libelle: 'Tiers', href: '/tiers', droit: { module: 'clients' }, onglets: [] },
@@ -98,7 +96,6 @@ export const SECTIONS: Section[] = [
       { href: '/reglages/utilisateurs', libelle: 'Utilisateurs',
         droit: { module: 'utilisateurs' } },
       { href: '/reglages/categories', libelle: 'Catégories', droit: { module: 'depenses' } },
-      { href: '/reglages/prestations', libelle: 'Prestations', droit: { module: 'prestations' } },
       { href: '/reglages/vehicules', libelle: 'Véhicules', droit: { module: 'depenses' } },
       { href: '/reglages/documents', libelle: 'Documents', droit: { module: 'documents' } },
       { href: '/reglages/audit', libelle: "Journal d'audit",

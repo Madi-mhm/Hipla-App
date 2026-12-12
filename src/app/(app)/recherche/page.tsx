@@ -25,6 +25,9 @@ export default async function Page({ searchParams }: {
   const [{ data: ecritures }, { data: depl }] = await Promise.all([
     supabase.from('pieces')
       .select('id, numero_piece, nature, date_piece, tiers_libelle, objet, montant_ttc, etat, notes, categories(libelle)')
+      // Les devis ne se font plus ici (Kontzo) : les anciens brouillons
+      // n'ont plus d'écran où mener.
+      .neq('nature', 'devis')
       .order('date_piece', { ascending: false }),
     supabase.from('deplacements')
       .select('id, numero_piece, date_trajet, depart, arrivee, motif, kilometres, aller_retour, statut')
@@ -43,8 +46,7 @@ export default async function Page({ searchParams }: {
     : 'depense' as const;
 
   const lienDe = (n: string, id: string) =>
-    n === 'devis' ? `/ventes/devis/${id}`
-    : n === 'vente' || n === 'avoir' ? `/ventes/${id}`
+    n === 'vente' || n === 'avoir' ? `/ventes/${id}`
     : n === 'banque' ? '/banque'
     : `/depenses/${id}`;
 

@@ -84,6 +84,11 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
     .select('identifiant, prenom, nom')
     .order('nom');
 
+  // Les clients connus, proposés quand l'entrée d'argent est une vente.
+  const { data: clients } = t.sens === 'credit'
+    ? await supabase.from('tiers').select('nom').eq('est_client', true).eq('actif', true).order('nom')
+    : { data: [] as { nom: string }[] };
+
   // Une règle déclarée ou un alias appris peut pré-remplir la saisie.
   const { data: regle } = await supabase.rpc('regle_pour_transaction', {
     p_transaction: id,
@@ -116,6 +121,7 @@ export default async function Page({ params }: { params: Promise<{ id: string }>
           soldes={(soldes ?? []) as SoldeAssocie[]}
           associes={(associes ?? []) as Associe[]}
           peutGerer={peut(profil.role, 'banque', 'update')}
+          clients={(clients ?? []).map((c) => c.nom)}
         />
       </div>
     </>

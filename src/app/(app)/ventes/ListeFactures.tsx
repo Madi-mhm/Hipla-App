@@ -7,23 +7,22 @@
  * devient exigible à l'ENCAISSEMENT, pas à l'émission. Une facture émise
  * en septembre et payée en novembre relève de novembre.
  *
- * C'est pourquoi l'encaissement demande une confirmation explicite : le
- * geste déclenche une obligation déclarative.
+ * Les factures sont émises dans Kontzo. Cet écran ne les fabrique plus :
+ * il les ENREGISTRE (PDF lu, montants confirmés), puis suit leur
+ * encaissement. Les pièces émises autrefois par l'application restent
+ * consultables telles quelles.
  */
 
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import Link from 'next/link';
 import Reference from '@/components/Reference';
-import { useRouter } from 'next/navigation';
-import { createClient } from '@/lib/supabase/client';
+import SaisieVente from '@/components/SaisieVente';
 import { money, date, daysUntil } from '@/lib/format';
 import Alerte from '@/components/Alerte';
 import {
   LIBELLE_STATUT_FACTURE, CLASSE_STATUT_FACTURE, LIBELLE_NATURE_FACTURE,
-  type Facture, type Prestation,
+  type Facture,
 } from '@/lib/types';
-import type { Tiers } from '@/lib/registre';
-import { aujourdhuiIso } from '@/lib/dates';
 import styles from './ventes.module.css';
 
 type Etat = {
@@ -35,77 +34,21 @@ type Etat = {
 
 type Props = {
   factures: Facture[];
-  clients: Tiers[];
-  prestations: Prestation[];
+  clients: string[];
   etat: Etat;
   peutGerer: boolean;
 };
 
 export default function ListeFactures({
-  factures, clients, prestations, etat, peutGerer,
+  factures, clients, etat, peutGerer,
 }: Props) {
-  const router = useRouter();
   const [ouvert, setOuvert] = useState(false);
-  const [enCours, setEnCours] = useState(false);
-  const [erreur, setErreur] = useState<string | null>(null);
-  const [succes, setSucces] = useState<string | null>(null);
   const [vue, setVue] = useState<'ouvertes' | 'toutes'>('ouvertes');
-
-  const [clientId, setClientId] = useState('');
-  const [nature, setNature] = useState('facture');
-  const [objet, setObjet] = useState('');
-  const [dateEmission, setDateEmission] = useState(aujourdhuiIso);
-  const [delai, setDelai] = useState('15');
-  const [factureLiee, setFactureLiee] = useState('');
 
   const ouvertes = factures.filter((f) =>
     ['brouillon', 'emise', 'partielle', 'impayee'].includes(f.statut)
   );
   const visibles = vue === 'ouvertes' ? ouvertes : factures;
-
-  // Une facture de solde se rattache à un acompte déjà ÉMIS : un
-  // brouillon d'acompte n'a encore rien facturé.
-  const acomptes = useMemo(
-    () => factures.filter((f) => f.nature === 'acompte'
-      && f.statut !== 'annulee' && f.statut !== 'brouillon'),
-    [factures]
-  );
-
-  const clientChoisi = clients.find((c) => c.id === clientId);
-
-  async function creer(e: React.FormEvent) {
-    e.preventDefault();
-    if (!clientId) return;
-    setErreur(null);
-    setEnCours(true);
-
-    // `creer_vente` reçoit directement le tiers. `creer_facture` passait
-    // par l'ancienne table `clients` et retrouvait le tiers par le nom.
-    // Un délai de 0 jour (paiement à réception) reste 0 : `|| 15` le
-    // transformait en 15.
-    const jours = parseInt(delai, 10);
-    const supabase = createClient();
-    const { data: res, error } = await supabase.rpc('creer_vente', {
-      p_tiers: clientId,
-      p_nature: nature === 'facture' ? 'vente' : nature,
-      p_piece_liee: nature === 'solde' && factureLiee ? factureLiee : null,
-      p_date: dateEmission,
-      p_objet: objet.trim() || null,
-      p_delai: Number.isNaN(jours) ? 15 : jours,
-    });
-
-    if (error || !res) {
-      setErreur(`Création impossible : ${error?.message}`);
-      setEnCours(false);
-      return;
-    }
-
-    const f = res as { id: string; numero_piece: string };
-    setOuvert(false);
-    setObjet('');
-    setEnCours(false);
-    router.push(`/ventes/${f.id}`);
-  }
 
   return (
     <>
@@ -152,9 +95,6 @@ export default function ListeFactures({
         </div>
       </div>
 
-      {erreur && <Alerte type="erreur" message={erreur} onFermer={() => setErreur(null)} />}
-      {succes && <Alerte type="succes" message={succes} onFermer={() => setSucces(null)} />}
-
       {(etat?.anomalies ?? 0) > 0 && (
         <Alerte type="erreur" message={
           `${etat?.anomalies} anomalie(s) détectée(s) sur vos factures — acomptes incohérents, ` +
@@ -162,92 +102,28 @@ export default function ListeFactures({
         } />
       )}
 
-      {/* ---------- Création ---------- */}
+      {/* ---------- Enregistrement d'une facture Kontzo ---------- */}
       {peutGerer && (
         <div className="card" style={{ marginBottom: '1.25rem' }}>
           <div className={styles.barre}>
-            <p className="card__title">Établir une facture</p>
+            <div>
+              <p className="card__title">Factures Kontzo</p>
+              <p className="muted" style={{ fontSize: 'var(--fs-xs)', marginTop: '.2rem', maxWidth: '62ch', lineHeight: 1.5 }}>
+                Une facture déjà payée s&apos;enregistre depuis son virement, dans{' '}
+                <Link href="/banque" style={{ color: 'var(--gold-ink)' }}>Banque</Link>.
+                Ici, celles qui ne le sont pas encore : le virement les retrouvera.
+              </p>
+            </div>
             <div style={{ display: 'flex', gap: '.5rem', flexWrap: 'wrap' }}>
-              {/* La recherche existait sans qu'aucune liste n'y mène. */}
               <Link href="/recherche" className="btn btn--ghost">Rechercher</Link>
               <button onClick={() => setOuvert(!ouvert)} className="btn btn--gold">
-                {ouvert ? 'Annuler' : '+ Nouvelle facture'}
+                {ouvert ? 'Fermer' : '+ Enregistrer une facture'}
               </button>
             </div>
           </div>
-
-          {clients.length === 0 ? (
-            <p className="muted" style={{ fontSize: 'var(--fs-sm)', marginTop: '.7rem' }}>
-              Aucun client enregistré.{' '}
-              <Link href="/tiers" style={{ color: 'var(--gold-ink)' }}>
-                Créez-en un d'abord
-              </Link>.
-            </p>
-          ) : ouvert && (
-            <form onSubmit={creer} className={styles.formulaire}>
-              <label className={styles.pleine}><span>Client *</span>
-                <select value={clientId} onChange={(e) => setClientId(e.target.value)} required>
-                  <option value="">Choisir…</option>
-                  {clients.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.nom}{c.ville ? ` — ${c.ville}` : ''}
-                    </option>
-                  ))}
-                </select></label>
-
-              <label><span>Nature</span>
-                <select value={nature} onChange={(e) => setNature(e.target.value)}>
-                  <option value="facture">Facture</option>
-                  <option value="acompte">Acompte</option>
-                  <option value="solde">Solde après acompte</option>
-                </select></label>
-
-              {nature === 'solde' && (
-                <label><span>Acompte à déduire</span>
-                  <select value={factureLiee} onChange={(e) => setFactureLiee(e.target.value)}>
-                    <option value="">Choisir…</option>
-                    {acomptes.filter((a) => !clientId || a.client_id === clientId).map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.numero_piece} · {money(Number(a.montant_ttc))}
-                      </option>
-                    ))}
-                  </select></label>
-              )}
-
-              <label><span>Date d'émission</span>
-                <input type="date" value={dateEmission}
-                  onChange={(e) => setDateEmission(e.target.value)} /></label>
-              <label><span>Délai de paiement (jours)</span>
-                <input type="number" value={delai} onChange={(e) => setDelai(e.target.value)}
-                  min="0" max="60" /></label>
-
-              <label className={styles.pleine}><span>Objet</span>
-                <input type="text" value={objet} onChange={(e) => setObjet(e.target.value)}
-                  placeholder="Nettoyage de fin de chantier — 12 rue des Alpes" /></label>
-
-              {clientChoisi && clientChoisi.delai_paiement !== parseInt(delai, 10) && (
-                <p className={`${styles.note} ${styles.pleine}`}>
-                  Ce client est habituellement réglé à {clientChoisi.delai_paiement} jours.
-                </p>
-              )}
-
-              {nature === 'acompte' && (
-                <p className={`${styles.note} ${styles.pleine}`}>
-                  Une facture d'acompte est une facture à part entière : elle
-                  porte son propre numéro et sa TVA devient exigible à son
-                  encaissement. La facture de solde la déduira automatiquement.
-                </p>
-              )}
-
-              <div className={styles.pleine}>
-                <button type="submit" className="btn btn--gold" disabled={enCours || !clientId}>
-                  {enCours ? 'Création…' : 'Créer et ajouter les lignes'}
-                </button>
-              </div>
-            </form>
-          )}
         </div>
       )}
+      {peutGerer && ouvert && <SaisieVente clients={clients} />}
 
       {/* ---------- Liste ---------- */}
       <div className="card">
@@ -271,16 +147,17 @@ export default function ListeFactures({
           <div className="etat-vide">
             <p>{vue === 'ouvertes' ? 'Aucune facture en cours.' : 'Aucune facture.'}</p>
             <p className="muted">
-              Une facture peut être établie directement, sans devis préalable.
-              La TVA ne deviendra exigible qu'à son encaissement.
+              Enregistrez ici les factures émises dans Kontzo. La TVA ne
+              deviendra exigible qu&apos;à leur encaissement.
             </p>
           </div>
         ) : (
           <div className="table-scroll">
-            <table style={{ minWidth: 760, fontSize: 'var(--fs-sm)' }}>
+            <table style={{ minWidth: 840, fontSize: 'var(--fs-sm)' }}>
               <thead>
                 <tr style={{ borderBottom: '1px solid var(--g-300)' }}>
                   <th style={th}>Pièce</th>
+                  <th style={th}>N° Kontzo</th>
                   <th style={th}>Client</th>
                   <th style={th} className="col-secondaire">Émise</th>
                   <th style={th}>Échéance</th>
@@ -312,6 +189,9 @@ export default function ListeFactures({
                             {LIBELLE_NATURE_FACTURE[f.nature]}
                           </span>
                         )}
+                      </td>
+                      <td style={td} className="mono">
+                        {f.numero_externe ?? <span className="muted">—</span>}
                       </td>
                       <td style={{ ...td, fontWeight: 500 }}>
                         {f.clients?.nom ?? '—'}

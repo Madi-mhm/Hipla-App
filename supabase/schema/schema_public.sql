@@ -1,6 +1,7 @@
 -- ============================================================
 -- SCHÉMA COMPLET DE LA BASE — exporté de la base de production
--- le 2026-09-11T14:15:27.336Z (lecture seule). Ne pas modifier à la main :
+-- le 2026-09-11T14:15:27.336Z (lecture seule).
+-- Mis à jour le 2026-12-12 (migrations 20261212a, b, c). Ne pas modifier à la main :
 -- ce fichier se régénère. Les changements passent par supabase/migrations.
 -- ============================================================
 set check_function_bodies = off;
@@ -249,7 +250,8 @@ create table public.deplacements (
   revu_par uuid,
   annule_le timestamp with time zone,
   annule_par uuid,
-  motif_annulation text
+  motif_annulation text,
+  indemnite_id uuid
 );
 create table public.documents_permanents (
   id uuid default gen_random_uuid() not null,
@@ -808,6 +810,7 @@ alter table contrats add constraint contrats_tiers_id_fkey FOREIGN KEY (tiers_id
 alter table declarations_tva add constraint declarations_tva_cloture_par_fkey FOREIGN KEY (cloture_par) REFERENCES profils(id);
 alter table deplacements add constraint deplacements_annule_par_fkey FOREIGN KEY (annule_par) REFERENCES profils(id) ON DELETE SET NULL;
 alter table deplacements add constraint deplacements_cree_par_fkey FOREIGN KEY (cree_par) REFERENCES profils(id) ON DELETE SET NULL;
+alter table deplacements add constraint deplacements_indemnite_id_fkey FOREIGN KEY (indemnite_id) REFERENCES pieces(id) ON DELETE SET NULL;
 alter table deplacements add constraint deplacements_revu_par_fkey FOREIGN KEY (revu_par) REFERENCES profils(id) ON DELETE SET NULL;
 alter table deplacements add constraint deplacements_valide_par_fkey FOREIGN KEY (valide_par) REFERENCES profils(id) ON DELETE SET NULL;
 alter table deplacements add constraint deplacements_vehicule_id_fkey FOREIGN KEY (vehicule_id) REFERENCES vehicules(id);
@@ -866,6 +869,7 @@ CREATE INDEX idx_contrat_echeances_attendues ON public.contrat_echeances USING b
 CREATE INDEX idx_contrats_actifs ON public.contrats USING btree (tiers_id) WHERE actif;
 CREATE UNIQUE INDEX idx_declaration_periode ON public.declarations_tva USING btree (periode_debut, periode_fin) WHERE (etat <> 'annulee'::text);
 CREATE INDEX idx_deplacements_date ON public.deplacements USING btree (date_trajet DESC);
+CREATE INDEX deplacements_indemnite_idx ON public.deplacements USING btree (indemnite_id);
 CREATE UNIQUE INDEX idx_deplacements_piece ON public.deplacements USING btree (numero_piece) WHERE (numero_piece IS NOT NULL);
 CREATE INDEX idx_deplacements_statut ON public.deplacements USING btree (statut);
 CREATE INDEX idx_documents_expiration ON public.documents_permanents USING btree (date_expiration) WHERE ((date_expiration IS NOT NULL) AND en_vigueur);
@@ -1230,7 +1234,12 @@ begin
 
   -- Une facture émise a été remise au client : on ne l'efface pas des
   -- comptes, on la corrige. L'avoir garde la trace de la correction.
-  if p.nature in ('vente','avoir') and p.etat = 'validee' then
+  -- Une facture KONTZO enregistrée ici n'est qu'une écriture : la facture
+  -- légale vit dans Kontzo. Une erreur de saisie s'annule (avec motif,
+  -- journalisée) ; une facture à corriger se corrige dans Kontzo, par
+  -- un avoir qu'on enregistre ensuite ici.
+  if p.nature in ('vente','avoir') and p.etat = 'validee'
+     and p.origine <> 'externe' then
     raise exception
       'Une facture émise ne s''annule pas (%). Établissez un avoir : il la corrige '
       'en gardant la trace, comme la loi l''exige.',
@@ -1310,29 +1319,14 @@ begin
     raise exception 'Un motif d''annulation est obligatoire';
   end if;
 
-  -- Déjà indemnisé : l'écriture d'indemnités couvre sa date.
-  select numero_piece into v_piece from public.pieces
-  where  nature = 'km' and etat <> 'annulee'
-    and  periode_debut <= d.date_trajet and periode_fin >= d.date_trajet
-  limit  1;
-  if found then
+  -- Déjà indemnisé : l'écriture qui le porte doit être annulée d'abord.
+  -- Un trajet non indemnisé n'entre dans le cumul d'aucune écriture :
+  -- il s'annule librement.
+  if public.trajet_indemnise(d.indemnite_id) then
+    select numero_piece into v_piece from public.pieces where id = d.indemnite_id;
     raise exception
       'Ce trajet est déjà indemnisé par l''écriture %. Annulez d''abord cette '
       'écriture (Dépenses), puis le trajet.', v_piece;
-  end if;
-
-  -- Une indemnité constatée plus tard dans l'année l'a compté dans son
-  -- cumul : le retirer fausserait sa tranche du barème.
-  select numero_piece into v_piece from public.pieces
-  where  nature = 'km' and etat <> 'annulee'
-    and  periode_fin > d.date_trajet
-    and  extract(year from periode_fin) = extract(year from d.date_trajet)
-  order  by periode_fin
-  limit  1;
-  if found then
-    raise exception
-      'L''écriture %, constatée après ce trajet, l''a compté dans le cumul annuel. '
-      'Annulez-la d''abord, puis le trajet.', v_piece;
   end if;
 
   update public.deplacements
@@ -1766,6 +1760,20 @@ AS $function$
   where  id = p_regle;
 $function$;
 
+CREATE OR REPLACE FUNCTION public.associe_du_vehicule(p_vehicule uuid)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+  -- Le propriétaire du véhicule : c'est lui qui en supporte l'usure.
+  select lower(trim(a.identifiant))
+  from   public.vehicules v
+  join   public.associes a on lower(v.proprietaire_nom) like '%' || lower(a.nom) || '%'
+  where  v.id = p_vehicule
+  limit  1;
+$function$;
+
 CREATE OR REPLACE FUNCTION public.attribuer_numero_abonnement()
  RETURNS trigger
  LANGUAGE plpgsql
@@ -1797,7 +1805,9 @@ begin
   case tg_table_name
     when 'depenses'       then v_prefixe := 'ACH'; v_date := new.date_depense;
     when 'frais_creation' then v_prefixe := 'CRE'; v_date := new.date_engagement;
-    when 'deplacements'   then v_prefixe := 'KM';  v_date := new.date_trajet;
+    -- 20261212b : les trajets ont leur propre séquence. Ils partageaient
+    -- « KM » avec les écritures d'indemnités, d'où des trous dans les deux.
+    when 'deplacements'   then v_prefixe := 'TRJ'; v_date := new.date_trajet;
     else return new;
   end case;
 
@@ -2249,6 +2259,19 @@ begin
 
   select * into t from public.transactions_qonto where id = p_transaction;
   if not found then raise exception 'Opération bancaire introuvable'; end if;
+
+  -- AJOUT 20261212a — une entrée d'argent ne règle pas une dépense, ni
+  -- une sortie une vente. Le rattachement manuel ne passait pas par
+  -- apparier(), qui l'écarte : deux remboursements Qonto avaient ainsi
+  -- été comptés en charges (ACH-2026-0054 et 0056, 18 € d'écart en banque).
+  if p.sens <> t.sens then
+    raise exception
+      'Sens opposés : l''opération est un % et l''écriture %. Une entrée d''argent '
+      'se rattache à une vente, un avoir fournisseur ou un apport ; une sortie, '
+      'à une dépense.',
+      case when t.sens = 'credit' then 'encaissement' else 'décaissement' end,
+      case when p.sens = 'credit' then 'un encaissement' else 'une dépense' end;
+  end if;
   if t.statut_traitement = 'rattachee' then
     raise exception 'Cette opération est déjà rattachée à une écriture';
   end if;
@@ -2425,25 +2448,24 @@ CREATE OR REPLACE FUNCTION public.constater_indemnites_km(p_debut date, p_fin da
 AS $function$
 declare
   v_annee      integer := extract(year from p_fin)::integer;
+  veh          record;
+  v_nb         integer;
   v_km_periode numeric;
-  v_km_annee   numeric;
   v_km_avant   numeric;
-  v_indemnite  numeric;
-  v_avant      numeric;
-  v_apres      numeric;
-  v_vehicule   uuid;
-  v_cv         smallint;
-  v_moteur     text;
+  v_km_apres   numeric;
   v_coef_avant numeric; v_forf_avant numeric;
   v_coef_apres numeric; v_forf_apres numeric;
+  v_avant      numeric;
+  v_apres      numeric;
+  v_indemnite  numeric;
+  v_majore     boolean;
+  v_associe    text;
   v_cat        uuid;
   v_compte     text;
   v_id         uuid;
   v_piece      text;
-  v_nb         integer;
-  v_nb_veh     integer;
-  v_associe    text;
-  v_majore     boolean := false;
+  v_pieces     jsonb := '[]'::jsonb;
+  v_motifs     text[] := array[]::text[];
 begin
   if auth.uid() is not null and not public.a_permission('depenses','validate') then
     raise exception 'Permission insuffisante';
@@ -2451,185 +2473,164 @@ begin
   if p_fin < p_debut then
     raise exception 'La fin de période précède son début';
   end if;
-
-  -- AJOUT — le barème est annuel : une période à cheval sur deux années
-  -- ferait consommer des trajets sans les indemniser.
+  -- Le barème est annuel : une période à cheval sur deux années ferait
+  -- consommer des trajets sans les indemniser.
   if extract(year from p_debut) <> extract(year from p_fin) then
     raise exception
       'Une période d''indemnités ne peut pas franchir le 31 décembre : le '
       'barème est annuel. Constatez décembre, puis janvier.';
   end if;
 
-  -- Un trajet déjà porté par une écriture ne peut pas l'être deux fois.
-  select count(*), coalesce(sum(kilometres * case when aller_retour then 2 else 1 end), 0)
-  into   v_nb, v_km_periode
-  from   public.deplacements d
-  where  d.statut = 'validee'
-    and  d.date_trajet between p_debut and p_fin
-    and  not exists (select 1 from public.pieces p
-                     where p.nature = 'km' and p.etat <> 'annulee'
-                       and p.periode_debut <= d.date_trajet
-                       and p.periode_fin   >= d.date_trajet);
-
-  if v_nb = 0 then
-    return jsonb_build_object('constate', false,
-      'motif', 'Aucun trajet validé et non encore indemnisé sur cette période.');
-  end if;
-
-  -- Le barème est progressif : l'indemnité d'une période est la
-  -- DIFFÉRENCE entre le cumul annuel avant et après.
-  select coalesce(sum(kilometres * case when aller_retour then 2 else 1 end), 0)
-  into   v_km_annee
-  from   public.deplacements
-  where  statut = 'validee'
-    and  extract(year from date_trajet) = v_annee
-    and  date_trajet <= p_fin;
-
-  v_km_avant := greatest(v_km_annee - v_km_periode, 0);
-
-  -- AJOUT — un seul véhicule par période, et on le vérifie.
-  select count(distinct vehicule_id) into v_nb_veh
-  from   public.deplacements
-  where  statut = 'validee' and date_trajet between p_debut and p_fin;
-
-  if v_nb_veh > 1 then
-    raise exception
-      'Cette période mêle % véhicules. Le barème dépend de la puissance '
-      'fiscale : constatez une période par véhicule.', v_nb_veh;
-  end if;
-
-  select vehicule_id into v_vehicule
-  from   public.deplacements
-  where  statut = 'validee' and date_trajet between p_debut and p_fin
-  group  by vehicule_id order by count(*) desc limit 1;
-
-  select cv_fiscaux, motorisation into v_cv, v_moteur
-  from   public.vehicules where id = v_vehicule;
-
-  if v_cv is null then
-    return jsonb_build_object('constate', false,
-      'motif', 'Puissance fiscale du véhicule non renseignée.');
-  end if;
-
-  -- AJOUT — l'associé bénéficiaire.
-  -- Le propriétaire du véhicule d'abord : c'est lui qui supporte
-  -- l'usure et le carburant. À défaut, l'auteur des trajets.
-  select lower(trim(a.identifiant)) into v_associe
-  from   public.vehicules v
-  join   public.associes a
-    on   lower(v.proprietaire_nom) like '%' || lower(a.nom) || '%'
-  where  v.id = v_vehicule
-  limit  1;
-
-  if v_associe is null then
-    select lower(trim(a.identifiant)) into v_associe
-    from   public.deplacements d
-    join   public.profils  pr on pr.id = d.cree_par
-    join   public.associes a  on lower(pr.nom_complet) like '%' || lower(a.nom) || '%'
-    where  d.statut = 'validee' and d.date_trajet between p_debut and p_fin
-    group  by a.identifiant order by count(*) desc limit 1;
-  end if;
-
-  if v_associe is null then
-    return jsonb_build_object('constate', false,
-      'motif', 'Impossible de désigner l''associé bénéficiaire : renseignez '
-               || 'le propriétaire du véhicule dans Réglages → Véhicules.');
-  end if;
-
-  select coefficient, forfait into v_coef_avant, v_forf_avant
-  from   public.bareme_km
-  where  annee = v_annee and v_cv between cv_min and cv_max
-    and  v_km_avant >= km_min and (km_max is null or v_km_avant <= km_max)
-  limit  1;
-
-  select coefficient, forfait into v_coef_apres, v_forf_apres
-  from   public.bareme_km
-  where  annee = v_annee and v_cv between cv_min and cv_max
-    and  v_km_annee >= km_min and (km_max is null or v_km_annee <= km_max)
-  limit  1;
-
-  if v_coef_apres is null then
-    return jsonb_build_object('constate', false,
-      'motif', 'Barème kilométrique introuvable pour ' || v_annee
-               || ' et ' || v_cv || ' CV : Réglages → Véhicules.');
-  end if;
-
-  v_avant := case when v_km_avant = 0 then 0
-                  else round(v_km_avant * coalesce(v_coef_avant, 0)
-                             + coalesce(v_forf_avant, 0), 2) end;
-  v_apres := round(v_km_annee * v_coef_apres + v_forf_apres, 2);
-
-  v_indemnite := round(v_apres - v_avant, 2);
-
-  -- AJOUT — la majoration de 20 % pour un véhicule électrique. Elle
-  -- s'applique au total, et donc à la différence des deux cumuls.
-  if v_moteur = 'electrique' then
-    v_indemnite := round(v_indemnite * 1.20, 2);
-    v_majore := true;
-  end if;
-
-  if v_indemnite <= 0 then
-    return jsonb_build_object('constate', false,
-      'motif', 'Indemnité nulle sur cette période.');
-  end if;
-
   select id, compte into v_cat, v_compte
-  from   public.categories
-  where  actif and libelle ilike '%kilom%' limit 1;
+  from   public.categories where actif and libelle ilike '%kilom%' limit 1;
 
-  insert into public.pieces (
-    nature, sens, origine, date_piece,
-    tiers_libelle, objet, categorie_id, compte,
-    montant_ht, taux_tva, montant_tva, montant_ttc,
-    tva_comptable, type_operation, regime_tva,
-    etat, moyen_paiement, paye_par,
-    attendu_en_banque, periode_debut, periode_fin,
-    notes, cree_par, valide_par, valide_le
-  ) values (
-    'km', 'debit', 'deplacements', p_fin,
-    'Indemnités kilométriques',
-    'Barème kilométrique — ' || to_char(v_km_periode, 'FM999990D0') || ' km'
-      || case when v_majore then ' · majoration électrique 20 %' else '' end,
-    v_cat, coalesce(v_compte, '6251'),
-    v_indemnite, 0, 0, v_indemnite,
-    0, 'service', 'hors_champ',
-    -- L'associé est désigné, plus écrit en dur.
-    'validee', 'avance_associe', v_associe,
-    false, p_debut, p_fin,
-    v_nb || ' trajets · cumul annuel porté de '
-      || to_char(v_km_avant, 'FM999990D0') || ' à '
-      || to_char(v_km_annee, 'FM999990D0') || ' km'
-      || ' · bénéficiaire ' || public.nom_associe(v_associe),
-    auth.uid(), auth.uid(), now()
-  )
-  returning id into v_id;
+  -- Une écriture par véhicule : le barème dépend de sa puissance et du
+  -- cumul de CE véhicule sur l'année, pas de celui de la société.
+  for veh in
+    select v.id, v.cv_fiscaux, v.motorisation, v.libelle
+    from   public.vehicules v
+    where  exists (select 1 from public.deplacements d
+                   where d.vehicule_id = v.id and d.statut = 'validee'
+                     and d.date_trajet between p_debut and p_fin
+                     and not public.trajet_indemnise(d.indemnite_id))
+    order  by v.libelle
+  loop
+    select count(*), coalesce(sum(public.km_effectifs(d)), 0)
+    into   v_nb, v_km_periode
+    from   public.deplacements d
+    where  d.vehicule_id = veh.id and d.statut = 'validee'
+      and  d.date_trajet between p_debut and p_fin
+      and  not public.trajet_indemnise(d.indemnite_id);
 
-  v_piece := public.numeroter_piece(v_id);
+    -- Le cumul déjà indemnisé de ce véhicule dans l'année : la
+    -- nouvelle écriture vaut la différence entre le barème appliqué au
+    -- cumul après et au cumul avant.
+    select coalesce(sum(public.km_effectifs(d)), 0) into v_km_avant
+    from   public.deplacements d
+    where  d.vehicule_id = veh.id and d.statut = 'validee'
+      and  extract(year from d.date_trajet) = v_annee
+      and  public.trajet_indemnise(d.indemnite_id);
 
-  insert into public.reglements (piece_id, date_reglement, montant, moyen, cree_par)
-  values (v_id, p_fin, v_indemnite, 'avance_associe', auth.uid());
+    v_km_apres := v_km_avant + v_km_periode;
 
-  perform public.journaliser(
-    'creation', 'pieces', v_id::text,
-    jsonb_build_object(
-      'resume', v_piece || ' · indemnités kilométriques — '
-                || to_char(v_indemnite, 'FM999999D00') || ' € · '
-                || public.nom_associe(v_associe),
-      'champs', jsonb_build_object(
-        'trajets', v_nb, 'km_periode', v_km_periode,
-        'cumul_avant', v_km_avant, 'cumul_apres', v_km_annee,
-        'associe', v_associe, 'majoration_electrique', v_majore,
-        'periode', p_debut || ' → ' || p_fin)));
+    if veh.cv_fiscaux is null then
+      v_motifs := v_motifs || (veh.libelle || ' : puissance fiscale non renseignée');
+      continue;
+    end if;
 
+    v_associe := public.associe_du_vehicule(veh.id);
+    if v_associe is null then
+      v_motifs := v_motifs || (veh.libelle || ' : propriétaire non relié à un associé '
+                               || '(Réglages → Véhicules)');
+      continue;
+    end if;
+
+    v_coef_avant := null; v_forf_avant := null;
+    select coefficient, forfait into v_coef_avant, v_forf_avant
+    from   public.bareme_km
+    where  annee = v_annee and veh.cv_fiscaux between cv_min and cv_max
+      and  v_km_avant >= km_min and (km_max is null or v_km_avant <= km_max)
+    limit  1;
+
+    v_coef_apres := null; v_forf_apres := null;
+    select coefficient, forfait into v_coef_apres, v_forf_apres
+    from   public.bareme_km
+    where  annee = v_annee and veh.cv_fiscaux between cv_min and cv_max
+      and  v_km_apres >= km_min and (km_max is null or v_km_apres <= km_max)
+    limit  1;
+
+    if v_coef_apres is null then
+      v_motifs := v_motifs || ('Barème ' || v_annee || ' introuvable pour '
+                               || veh.cv_fiscaux || ' CV');
+      continue;
+    end if;
+
+    v_avant := case when v_km_avant = 0 then 0
+                    else round(v_km_avant * coalesce(v_coef_avant, 0)
+                               + coalesce(v_forf_avant, 0), 2) end;
+    v_apres := round(v_km_apres * v_coef_apres + v_forf_apres, 2);
+    v_indemnite := round(v_apres - v_avant, 2);
+
+    -- Majoration de 20 % pour un véhicule électrique.
+    v_majore := veh.motorisation = 'electrique';
+    if v_majore then v_indemnite := round(v_indemnite * 1.20, 2); end if;
+
+    if v_indemnite <= 0 then
+      v_motifs := v_motifs || (veh.libelle || ' : indemnité nulle');
+      continue;
+    end if;
+
+    insert into public.pieces (
+      nature, sens, origine, date_piece,
+      tiers_libelle, objet, categorie_id, compte,
+      montant_ht, taux_tva, montant_tva, montant_ttc,
+      tva_comptable, type_operation, regime_tva,
+      etat, moyen_paiement, paye_par,
+      attendu_en_banque, periode_debut, periode_fin,
+      notes, cree_par, valide_par, valide_le
+    ) values (
+      'km', 'debit', 'deplacements', p_fin,
+      'Indemnités kilométriques',
+      'Barème kilométrique — ' || to_char(v_km_periode, 'FM999990D0') || ' km'
+        || case when v_majore then ' · majoration électrique 20 %' else '' end,
+      v_cat, coalesce(v_compte, '6251'),
+      v_indemnite, 0, 0, v_indemnite,
+      0, 'service', 'hors_champ',
+      'validee', 'avance_associe', v_associe,
+      false, p_debut, p_fin,
+      v_nb || ' trajets · ' || veh.libelle || ' · cumul annuel du véhicule porté de '
+        || to_char(v_km_avant, 'FM999990D0') || ' à '
+        || to_char(v_km_apres, 'FM999990D0') || ' km'
+        || ' · bénéficiaire ' || public.nom_associe(v_associe),
+      auth.uid(), auth.uid(), now()
+    )
+    returning id into v_id;
+
+    v_piece := public.numeroter_piece(v_id);
+
+    update public.deplacements d
+    set    indemnite_id = v_id
+    where  d.vehicule_id = veh.id and d.statut = 'validee'
+      and  d.date_trajet between p_debut and p_fin
+      and  not public.trajet_indemnise(d.indemnite_id);
+
+    insert into public.reglements (piece_id, date_reglement, montant, moyen, cree_par)
+    values (v_id, p_fin, v_indemnite, 'avance_associe', auth.uid());
+
+    perform public.journaliser(
+      'creation', 'pieces', v_id::text,
+      jsonb_build_object(
+        'resume', v_piece || ' · indemnités kilométriques — '
+                  || to_char(v_indemnite, 'FM999999D00') || ' € · '
+                  || public.nom_associe(v_associe),
+        'champs', jsonb_build_object(
+          'trajets', v_nb, 'km_periode', v_km_periode, 'vehicule', veh.libelle,
+          'cumul_avant', v_km_avant, 'cumul_apres', v_km_apres,
+          'associe', v_associe, 'majoration_electrique', v_majore,
+          'periode', p_debut || ' → ' || p_fin)));
+
+    v_pieces := v_pieces || jsonb_build_object(
+      'id', v_id, 'numero_piece', v_piece, 'associe', v_associe,
+      'vehicule', veh.libelle, 'trajets', v_nb, 'km_periode', v_km_periode,
+      'cumul_annuel', v_km_apres, 'indemnite', v_indemnite);
+  end loop;
+
+  if jsonb_array_length(v_pieces) = 0 then
+    return jsonb_build_object('constate', false,
+      'motif', coalesce(array_to_string(v_motifs, ' · '),
+                        'Aucun trajet validé et non encore indemnisé sur cette période.'));
+  end if;
+
+  -- Les champs d'une seule écriture restent en tête de la réponse :
+  -- l'écran les lit tels quels.
   return jsonb_build_object(
     'constate', true,
-    'id', v_id, 'numero_piece', v_piece,
-    'trajets', v_nb,
-    'km_periode', v_km_periode,
-    'cumul_annuel', v_km_annee,
-    'associe', v_associe,
-    'majoration_electrique', v_majore,
-    'indemnite', v_indemnite);
+    'pieces', v_pieces,
+    'numero_piece', (select string_agg(x->>'numero_piece', ', ') from jsonb_array_elements(v_pieces) x),
+    'trajets', (select sum((x->>'trajets')::int) from jsonb_array_elements(v_pieces) x),
+    'km_periode', (select sum((x->>'km_periode')::numeric) from jsonb_array_elements(v_pieces) x),
+    'indemnite', (select sum((x->>'indemnite')::numeric) from jsonb_array_elements(v_pieces) x),
+    'avertissements', to_jsonb(v_motifs));
 end;
 $function$;
 
@@ -4390,10 +4391,7 @@ AS $function$
     'sans_banque', (select count(*) from public.v_completude
                     where anomalie = 'piece_sans_banque'),
     'compte_courant',
-                   (select coalesce(sum(case when sens = 'debit' then montant_ttc
-                                             else -montant_ttc end), 0)
-                    from public.pieces
-                    where etat = 'validee' and moyen_paiement = 'avance_associe')
+                   public.solde_compte_courant_total()
   );
 $function$;
 
@@ -4462,9 +4460,7 @@ begin
   select count(*) into v_n from public.deplacements d
   where  d.statut in ('validee', 'en_attente') and d.date_trajet <= e.date_fin
     and  d.date_trajet >= e.date_debut
-    and  not exists (select 1 from public.pieces p
-                     where p.nature = 'km' and p.etat <> 'annulee'
-                       and p.periode_debut <= d.date_trajet and p.periode_fin >= d.date_trajet);
+    and  not public.trajet_indemnise(d.indemnite_id);
   v_etapes := v_etapes || jsonb_build_object('cle', 'km',
     'libelle', 'Indemnités kilométriques constatées', 'ok', v_n = 0,
     'mesure', case when v_n = 0 then 'Tous les trajets indemnisés'
@@ -5095,6 +5091,132 @@ begin
 end;
 $function$;
 
+CREATE OR REPLACE FUNCTION public.importer_vente(p_client text, p_date date, p_numero text, p_montant_ht numeric, p_taux_tva numeric, p_montant_tva numeric, p_montant_ttc numeric, p_objet text DEFAULT NULL::text, p_date_prestation date DEFAULT NULL::date, p_avoir boolean DEFAULT false, p_transaction uuid DEFAULT NULL::uuid, p_notes text DEFAULT NULL::text, p_extrait_ia boolean DEFAULT false, p_confiance numeric DEFAULT NULL::numeric, p_date_echeance date DEFAULT NULL::date)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+declare
+  t        record;
+  v_numero text := nullif(trim(coalesce(p_numero, '')), '');
+  v_client text := nullif(trim(coalesce(p_client, '')), '');
+  v_ht     numeric := round(abs(coalesce(p_montant_ht, 0)), 2);
+  v_tva    numeric := round(abs(coalesce(p_montant_tva, 0)), 2);
+  v_ttc    numeric := round(abs(coalesce(p_montant_ttc, 0)), 2);
+  v_tiers  uuid;
+  v_id     uuid;
+  v_piece  text;
+  v_existe text;
+  v_regle  jsonb;
+  v_delai  smallint;
+begin
+  if auth.uid() is not null and not public.a_permission('ventes', 'create') then
+    raise exception 'Permission insuffisante';
+  end if;
+
+  if v_client is null then raise exception 'Le client est obligatoire.'; end if;
+  if v_numero is null then
+    raise exception 'Le numéro de la facture Kontzo est obligatoire : c''est lui qui la retrouve.';
+  end if;
+  if p_date is null then raise exception 'La date de la facture est obligatoire.'; end if;
+  if v_ttc <= 0 then raise exception 'Montant TTC nul.'; end if;
+  if abs(v_ht + v_tva - v_ttc) >= 0.02 then
+    raise exception 'HT (%) + TVA (%) ne font pas le TTC (%). Vérifiez les montants.',
+      to_char(v_ht, 'FM999999990D00'), to_char(v_tva, 'FM999999990D00'),
+      to_char(v_ttc, 'FM999999990D00');
+  end if;
+
+  -- Une facture ne s'enregistre qu'une fois.
+  select numero_piece into v_existe
+  from   public.pieces
+  where  nature in ('vente', 'avoir') and etat <> 'annulee'
+    and  lower(trim(numero_externe)) = lower(v_numero)
+  limit  1;
+  if found then
+    raise exception 'La facture % est déjà enregistrée (%).', v_numero, v_existe;
+  end if;
+
+  if p_transaction is not null then
+    select * into t from public.transactions_qonto where id = p_transaction;
+    if not found then raise exception 'Opération bancaire introuvable'; end if;
+    if t.statut_traitement <> 'a_traiter' then
+      raise exception 'Cette opération est déjà traitée.';
+    end if;
+    if p_avoir and t.sens <> 'debit' then
+      raise exception 'Un avoir remboursé au client se rattache à une SORTIE d''argent.';
+    end if;
+    if not p_avoir and t.sens <> 'credit' then
+      raise exception 'Une facture encaissée se rattache à une ENTRÉE d''argent.';
+    end if;
+    if abs(abs(t.montant) - v_ttc) >= 0.005 then
+      raise exception
+        'La facture fait % € TTC, le virement % €. Pour un paiement partiel ou '
+        'groupé, enregistrez la facture depuis Ventes, puis rattachez le virement.',
+        to_char(v_ttc, 'FM999999990D00'), to_char(abs(t.montant), 'FM999999990D00');
+    end if;
+  end if;
+
+  v_tiers := public.trouver_ou_creer_tiers(v_client, false, true);
+  update public.tiers set est_client = true where id = v_tiers and not est_client;
+  select delai_paiement into v_delai from public.tiers where id = v_tiers;
+
+  insert into public.pieces (
+    nature, sens, origine, date_piece,
+    tiers_id, tiers_libelle, objet, compte,
+    montant_ht, taux_tva, montant_tva, montant_ttc,
+    tva_comptable, type_operation, regime_tva,
+    etat, moyen_paiement, attendu_en_banque,
+    delai_paiement, date_echeance, date_prestation,
+    numero_externe, notes, extrait_par_ia, confiance_extraction,
+    cree_par, valide_par, valide_le
+  ) values (
+    case when p_avoir then 'avoir' else 'vente' end,
+    case when p_avoir then 'debit' else 'credit' end,
+    'externe', p_date,
+    v_tiers, v_client,
+    coalesce(nullif(trim(coalesce(p_objet, '')), ''),
+             case when p_avoir then 'Avoir Kontzo ' else 'Facture Kontzo ' end || v_numero),
+    '706',
+    v_ht, coalesce(p_taux_tva, 0), v_tva, v_ttc,
+    -- La TVA collectée vaut la TVA facturée ; elle devient exigible à
+    -- l'encaissement (v_tva_exigible lit les règlements).
+    v_tva, 'service', 'france',
+    'validee', 'virement', true,
+    -- L'échéance imprimée sur la facture ; à défaut, le délai du client.
+    greatest(coalesce(p_date_echeance, p_date + coalesce(v_delai, 15)) - p_date, 0),
+    coalesce(p_date_echeance, p_date + coalesce(v_delai, 15)),
+    p_date_prestation,
+    v_numero,
+    coalesce(p_notes, 'Facture émise dans Kontzo, enregistrée d''après son PDF.'),
+    coalesce(p_extrait_ia, false), p_confiance,
+    auth.uid(), auth.uid(), now()
+  )
+  returning id into v_id;
+
+  v_piece := public.numeroter_piece(v_id);
+
+  perform public.journaliser(
+    'creation', 'pieces', v_id::text,
+    jsonb_build_object(
+      'resume', v_piece || ' · ' || case when p_avoir then 'avoir' else 'facture' end
+                || ' Kontzo ' || v_numero || ' · ' || v_client || ' — '
+                || to_char(v_ttc, 'FM999999D00') || ' € TTC',
+      'champs', jsonb_build_object(
+        'numero_kontzo', v_numero, 'client', v_client, 'date', p_date,
+        'montant_ht', v_ht, 'montant_tva', v_tva, 'montant_ttc', v_ttc,
+        'extrait_ia', coalesce(p_extrait_ia, false))));
+
+  if p_transaction is not null then
+    v_regle := public.confirmer_appariement(v_id, p_transaction, false);
+  end if;
+
+  return jsonb_build_object(
+    'id', v_id, 'numero_piece', v_piece, 'tiers_id', v_tiers,
+    'encaissee', p_transaction is not null);
+end;
+$function$;
+
 CREATE OR REPLACE FUNCTION public.indemnite_km(p_vehicule uuid, p_annee smallint)
  RETURNS numeric
  LANGUAGE plpgsql
@@ -5258,10 +5380,7 @@ begin
   into   v_nb, v_km, v_premier, v_dernier
   from   public.deplacements d
   where  d.statut = 'validee'
-    and  not exists (select 1 from public.pieces p
-                     where p.nature = 'km' and p.etat <> 'annulee'
-                       and p.periode_debut <= d.date_trajet
-                       and p.periode_fin   >= d.date_trajet);
+    and  not public.trajet_indemnise(d.indemnite_id);
 
   -- Le cumul annuel commande la tranche : sans lui, on ne sait pas
   -- quel coefficient s'appliquera.
@@ -6739,12 +6858,7 @@ begin
         select coalesce(sum(net_a_payer - montant_regle), 0) from public.pieces
         where  etat = 'validee' and nature = 'vente'
           and  montant_regle < net_a_payer - 0.005 and date_piece <= p_fin),
-      'compte_courant', (
-        select coalesce(sum(case when sens = 'debit' then montant_ttc
-                                 else -montant_ttc end), 0)
-        from   public.pieces
-        where  etat = 'validee' and moyen_paiement = 'avance_associe'
-          and  date_piece <= p_fin)),
+      'compte_courant', public.solde_compte_courant_total(p_fin)),
 
     -- Ce qui reste à faire : un rapport honnête dit aussi ce qui manque.
     'points_ouverts', jsonb_build_object(
@@ -6996,6 +7110,39 @@ begin
     'Période de TVA déjà déclarée (%) : cette opération changerait une déclaration figée. '
     'Si elle n''est pas encore déposée, annulez-la dans TVA → Déclarations puis refaites-la ; '
     'sinon, enregistrez la correction à une date de la période en cours.', p_periode;
+end;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.refuser_trajet_double()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+declare v_autre text;
+begin
+  if new.statut not in ('en_attente', 'validee') then return new; end if;
+
+  select numero_piece into v_autre
+  from   public.deplacements
+  where  id <> new.id
+    and  statut in ('en_attente', 'validee')
+    and  vehicule_id = new.vehicule_id
+    and  date_trajet = new.date_trajet
+    and  lower(trim(depart))  = lower(trim(new.depart))
+    and  lower(trim(arrivee)) = lower(trim(new.arrivee))
+    and  kilometres = new.kilometres
+    and  aller_retour = new.aller_retour
+    and  lower(trim(motif)) = lower(trim(new.motif))
+  limit  1;
+
+  if found then
+    raise exception
+      'Ce trajet existe déjà (%) : même véhicule, même jour, même trajet et même motif. '
+      'S''il a vraiment été fait deux fois, précisez-le dans le motif.',
+      coalesce(v_autre, 'en attente');
+  end if;
+  return new;
 end;
 $function$;
 
@@ -7880,11 +8027,7 @@ begin
       select coalesce(sum(net_a_payer - montant_regle), 0) from public.pieces
       where  etat = 'validee' and nature = 'vente'
         and  montant_regle < net_a_payer - 0.005),
-    'compte_courant', (
-      select coalesce(sum(case when sens = 'debit' then montant_ttc
-                               else -montant_ttc end), 0)
-      from   public.pieces
-      where  etat = 'validee' and moyen_paiement = 'avance_associe'),
+    'compte_courant', public.solde_compte_courant_total(),
     'solde_banque', (
       select coalesce(sum(case when sens = 'credit' then montant else -montant end), 0)
       from   public.transactions_qonto where statut_qonto = 'completed')
@@ -7977,6 +8120,23 @@ AS $function$
     from   public.v_compte_courant
     group  by associe
   ) s;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.solde_compte_courant_total(p_fin date DEFAULT NULL::date)
+ RETURNS numeric
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+  -- Ce que la société doit aux associés : avances, apports, moins les
+  -- remboursements (v_compte_courant), moins un éventuel avoir encaissé
+  -- par un associé pour le compte de la société.
+  select coalesce((select sum(montant) from public.v_compte_courant
+                   where p_fin is null or date_ecriture <= p_fin), 0)
+       - coalesce((select sum(montant_ttc) from public.pieces
+                   where etat = 'validee' and moyen_paiement = 'avance_associe'
+                     and sens = 'credit'
+                     and (p_fin is null or date_piece <= p_fin)), 0);
 $function$;
 
 CREATE OR REPLACE FUNCTION public.solde_controle()
@@ -8353,10 +8513,7 @@ begin
       from   public.pieces
       where  etat = 'validee' and nature in ('achat','creation')
         and  abs(net_a_payer - montant_regle) > 0.005),
-    'compte_courant', (
-      select coalesce(sum(case when sens = 'debit' then montant_ttc else -montant_ttc end), 0)
-      from   public.pieces
-      where  etat = 'validee' and moyen_paiement = 'avance_associe'),
+    'compte_courant', public.solde_compte_courant_total(),
     'tva_a_payer', (
       select coalesce(sum(case when sens = 'credit' then tva else -tva end), 0)
       from   public.v_tva_exigible
@@ -8526,6 +8683,18 @@ AS $function$
          like '%' || upper(trim(p_motif)) || '%'
   order  by t.date_operation desc
   limit  25;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.trajet_indemnise(p_piece uuid)
+ RETURNS boolean
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+  -- Une écriture annulée n'indemnise plus rien : le trajet redevient
+  -- à constater.
+  select p_piece is not null and exists (
+    select 1 from public.pieces where id = p_piece and nature = 'km' and etat <> 'annulee');
 $function$;
 
 CREATE OR REPLACE FUNCTION public.trouver_ou_creer_tiers(p_nom text, p_fournisseur boolean DEFAULT false, p_client boolean DEFAULT false)
@@ -9309,6 +9478,7 @@ SELECT e.id AS echeance_id,
 CREATE TRIGGER trg_piece_abonnements BEFORE INSERT ON public.abonnements FOR EACH ROW EXECUTE FUNCTION attribuer_numero_abonnement();
 CREATE TRIGGER trg_piece_clients BEFORE INSERT ON public.clients FOR EACH ROW EXECUTE FUNCTION numeroter_client();
 CREATE TRIGGER trg_tiers_client AFTER INSERT OR UPDATE ON public.clients FOR EACH ROW EXECUTE FUNCTION synchroniser_tiers_client();
+CREATE TRIGGER trg_refuser_trajet_double BEFORE INSERT OR UPDATE OF vehicule_id, date_trajet, depart, arrivee, kilometres, aller_retour, motif, statut ON public.deplacements FOR EACH ROW EXECUTE FUNCTION refuser_trajet_double();
 CREATE TRIGGER trg_piece_deplacements BEFORE INSERT ON public.deplacements FOR EACH ROW EXECUTE FUNCTION attribuer_numero_piece();
 CREATE TRIGGER trg_rerouter_justificatif BEFORE INSERT ON public.justificatifs FOR EACH ROW EXECUTE FUNCTION rerouter_justificatif();
 CREATE TRIGGER trg_verifier_payeur BEFORE INSERT OR UPDATE OF paye_par ON public.pieces FOR EACH ROW EXECUTE FUNCTION verifier_payeur();
@@ -9672,6 +9842,8 @@ grant execute on function apparier(uuid,uuid) to authenticated;
 grant execute on function apparier(uuid,uuid) to service_role;
 grant execute on function appliquer_regle(uuid) to authenticated;
 grant execute on function appliquer_regle(uuid) to service_role;
+grant execute on function associe_du_vehicule(uuid) to authenticated;
+grant execute on function associe_du_vehicule(uuid) to service_role;
 grant execute on function attribuer_numero_abonnement() to authenticated;
 grant execute on function attribuer_numero_abonnement() to service_role;
 grant execute on function attribuer_numero_piece() to authenticated;
@@ -9798,6 +9970,8 @@ grant execute on function generer_echeances(uuid,smallint) to authenticated;
 grant execute on function generer_echeances(uuid,smallint) to service_role;
 grant execute on function generer_lignes_logements(uuid,uuid[],boolean) to authenticated;
 grant execute on function generer_lignes_logements(uuid,uuid[],boolean) to service_role;
+grant execute on function importer_vente(text,date,text,numeric,numeric,numeric,numeric,text,date,boolean,uuid,text,boolean,numeric,date) to authenticated;
+grant execute on function importer_vente(text,date,text,numeric,numeric,numeric,numeric,text,date,boolean,uuid,text,boolean,numeric,date) to service_role;
 grant execute on function indemnite_km(uuid,smallint) to authenticated;
 grant execute on function indemnite_km(uuid,smallint) to service_role;
 grant execute on function inscrire_immobilisation(uuid,date,smallint,numeric,text) to authenticated;
@@ -9879,6 +10053,8 @@ grant execute on function recalculer_reglements() to authenticated;
 grant execute on function recalculer_reglements() to service_role;
 grant execute on function refuser_periode_declaree(text) to authenticated;
 grant execute on function refuser_periode_declaree(text) to service_role;
+grant execute on function refuser_trajet_double() to authenticated;
+grant execute on function refuser_trajet_double() to service_role;
 grant execute on function regle_pour_transaction(uuid) to authenticated;
 grant execute on function regle_pour_transaction(uuid) to service_role;
 grant execute on function reglement_declare(uuid,date) to authenticated;
@@ -9922,6 +10098,8 @@ grant execute on function similarite_tiers(text,text) to authenticated;
 grant execute on function similarite_tiers(text,text) to service_role;
 grant execute on function solde_compte_courant() to authenticated;
 grant execute on function solde_compte_courant() to service_role;
+grant execute on function solde_compte_courant_total(date) to authenticated;
+grant execute on function solde_compte_courant_total(date) to service_role;
 grant execute on function solde_controle() to authenticated;
 grant execute on function solde_controle() to service_role;
 grant execute on function solde_reconstitue() to authenticated;
@@ -9943,6 +10121,8 @@ grant execute on function taille_base() to authenticated;
 grant execute on function taille_base() to service_role;
 grant execute on function tester_regle(text,text) to authenticated;
 grant execute on function tester_regle(text,text) to service_role;
+grant execute on function trajet_indemnise(uuid) to authenticated;
+grant execute on function trajet_indemnise(uuid) to service_role;
 grant execute on function trouver_ou_creer_tiers(text,boolean,boolean) to authenticated;
 grant execute on function trouver_ou_creer_tiers(text,boolean,boolean) to service_role;
 grant execute on function usage_ia_annuel() to authenticated;

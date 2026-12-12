@@ -52,7 +52,7 @@ export default async function Page() {
     (enAttente ?? []).map(async (t) => {
       const { data: tx } = await supabase
         .from('transactions_qonto')
-        .select('chemin_justificatif, type_justificatif, nom_justificatif')
+        .select('chemin_justificatif, type_justificatif, nom_justificatif, sens')
         .eq('id', t.id).single();
 
       let url: string | null = null;
@@ -114,6 +114,7 @@ export default async function Page() {
 
       return {
         ...t,
+        sens: (tx?.sens ?? 'debit') as 'debit' | 'credit',
         url,
         typeMime: typeReel(tx?.type_justificatif, tx?.nom_justificatif ?? t.nom_justificatif),
         correspondance: corr,

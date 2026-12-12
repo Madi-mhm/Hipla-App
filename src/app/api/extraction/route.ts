@@ -93,6 +93,41 @@ Règles :
 - Un achat ponctuel de matériel durable au-delà de 500 € HT est une
   immobilisation, pas une charge : signale-le dans remarques.`;
 
+/**
+ * Lecture d'une facture DE VENTE, émise par Hipla dans Kontzo.
+ *
+ * Le vendeur est toujours Hipla : ce qu'il faut lire, c'est le CLIENT,
+ * le numéro Kontzo et les montants. Aucune catégorie de charge ici.
+ */
+const CONSIGNE_VENTE = `Tu analyses une facture (ou un avoir) ÉMISE par la société Hipla Services
+à l'un de ses clients. Hipla Services est le VENDEUR : ne la renvoie jamais
+comme client.
+Renvoie UNIQUEMENT un objet JSON, sans texte autour, sans balises de code.
+{
+  "type_document": "facture | avoir",
+  "client": "nom du client facturé (société ou particulier)",
+  "numero_facture": "numéro de la facture tel qu'imprimé, null si absent",
+  "date": "AAAA-MM-JJ, date d'émission de la facture",
+  "date_prestation": "AAAA-MM-JJ, date ou fin de période de la prestation, null si absente",
+  "date_echeance": "AAAA-MM-JJ, null si absente",
+  "montant_ht": 0.00,
+  "taux_tva": 20,
+  "montant_tva": 0.00,
+  "montant_ttc": 0.00,
+  "description": "objet de la facture en 3 à 10 mots, ex. « ménage fin de séjour chalet Manali »",
+  "confiance": 0.95,
+  "remarques": "ce qui est illisible ou incertain, null si tout est net"
+}
+Règles :
+- Les montants sont des nombres positifs, jamais des chaînes. Point décimal.
+  Pour un avoir aussi : le signe est porté par type_document.
+- Si plusieurs taux de TVA figurent, mets le taux principal dans taux_tva,
+  les TOTAUX de la facture dans les montants, et signale-le dans remarques.
+- Si un acompte est déduit, montant_ttc est le TOTAL TTC de la facture et
+  remarques le signale avec le net à payer.
+- Si un champ est illisible, mets null plutôt que d'inventer.
+- confiance reflète ta certitude globale, de 0 à 1.`;
+
 export async function POST(request: NextRequest) {
   const debut = Date.now();
 
@@ -127,9 +162,11 @@ export async function POST(request: NextRequest) {
 
   try {
     const corps = await request.json();
-    const { fichier, typeMime, nomFichier, taille } = corps as {
+    const { fichier, typeMime, nomFichier, taille, mode } = corps as {
       fichier: string; typeMime: string; nomFichier: string; taille: number;
+      mode?: 'depense' | 'vente';
     };
+    const vente = mode === 'vente';
 
     if (!fichier || !typeMime) {
       return NextResponse.json({ erreur: 'Fichier manquant.' }, { status: 400 });
@@ -196,7 +233,9 @@ export async function POST(request: NextRequest) {
             role: 'user',
             content: [
               contenu,
-              { type: 'text', text: `${CONSIGNE}\n\nCatégories disponibles :\n${listeCategories}` },
+              { type: 'text', text: vente
+                  ? CONSIGNE_VENTE
+                  : `${CONSIGNE}\n\nCatégories disponibles :\n${listeCategories}` },
             ],
           }],
         }),
@@ -321,6 +360,29 @@ export async function POST(request: NextRequest) {
       confiance: Number(extrait.confiance ?? 0),
       duree: Date.now() - debut,
     });
+
+    // ---- Vente : déjà enregistrée sous ce numéro ? ----
+    if (vente) {
+      let dejaEnregistree = null;
+      if (extrait.numero_facture) {
+        const { data: d } = await supabase.from('pieces')
+          .select('id, numero_piece, tiers_libelle, montant_ttc')
+          .in('nature', ['vente', 'avoir']).neq('etat', 'annulee')
+          .ilike('numero_externe', String(extrait.numero_facture).trim())
+          .limit(1).maybeSingle();
+        dejaEnregistree = d ?? null;
+      }
+      return NextResponse.json({
+        succes: true, extrait, coherent, dejaEnregistree,
+        usage: {
+          cout: Number(cout.toFixed(6)),
+          tokens: entree + sortie,
+          reste: PLAFOND_MENSUEL - dejaFait - 1,
+          plafond: PLAFOND_MENSUEL,
+        },
+        duree_ms: Date.now() - debut,
+      });
+    }
 
     // ---- Doublon ? ----
     let doublons = null;
